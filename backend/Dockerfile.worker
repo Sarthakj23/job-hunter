@@ -18,7 +18,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements/ requirements/
-RUN pip install -r requirements/worker.txt \
+RUN pip install -r requirements/worker.txt
+
+# libatomic1 comes first: Playwright's bundled Node needs it just to start, and the
+# slim base lacks it. --with-deps then installs Chromium's own system libraries.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
  && playwright install --with-deps chromium \
  && rm -rf /var/lib/apt/lists/*
 
