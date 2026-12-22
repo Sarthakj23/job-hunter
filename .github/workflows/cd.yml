@@ -1,0 +1,95 @@
+# CD: publish the three images to GitHub Container Registry.
+#
+#   - after CI passes on main  → tags :latest and :sha-<short>
+#   - on a version tag (v1.2.3) → tags :1.2.3 and :1.2
+#
+# Run the published stack anywhere with:  make pull   (docker compose pull && up --no-build)
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: Publish ${{ matrix.service }} image
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: backend
+            context: backend
+            file: backend/Dockerfile
+          - service: worker
+            context: backend
+            file: backend/Dockerfile.worker
+          - service: frontend
+            context: frontend
+            file: frontend/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # For workflow_run, build exactly the commit CI tested.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Short SHA
+        id: vars
+        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/job-hunter-${{ matrix.service }}
+          tags: |
+            type=raw,value=sha-${{ steps.vars.outputs.sha }}
+            type=raw,value=latest,enable=${{ github.event_name != 'push' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,scope=${{ matrix.service }},mode=max
+
+  summary:
+    name: Release summary
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write summary
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          {
+            echo "### Images published to GHCR"
+            for s in backend worker frontend; do echo "- \`ghcr.io/$owner/job-hunter-$s\`"; done
+            echo
+            echo "Deploy on any Docker host with the repo's docker-compose.yml:"
+            echo '```bash'
+            echo "IMAGE_PREFIX=ghcr.io/$owner/job-hunter make pull"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
