@@ -36,6 +36,9 @@ export interface Job {
   missing_skills: string[]
 }
 
+// Found, but Gemini never returned a score for it.
+export type UnscoredJob = Pick<Job, 'id' | 'title' | 'company' | 'url' | 'board'>
+
 export type ApplicationStatus =
   | 'submitted'
   | 'submitted_unconfirmed'
@@ -69,6 +72,7 @@ export interface Run {
   resume_name: string
   found_count: number
   jobs: Job[] // the shortlist: at or above the threshold, best first
+  unscored_jobs: UnscoredJob[]
   approved_job_ids: string[]
   mode: ApplyMode
   results: Application[]

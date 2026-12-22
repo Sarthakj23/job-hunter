@@ -2,8 +2,8 @@ from pathlib import Path
 
 from app import queue
 from app.config import get_settings
-from app.db import SessionLocal
-from app.models import Run
+from app.db import SessionLocal, engine, init_db
+from app.models import Run, UnscoredJob
 from tests.conftest import PDF
 
 
@@ -117,3 +117,24 @@ def test_resume_file_lands_in_upload_dir(client):
     run_id = upload(client).json()["id"]
     with SessionLocal() as db:
         assert Path(db.get(Run, run_id).resume_path).exists()
+
+
+def test_get_run_lists_unscored_jobs(client, awaiting_run, session_factory):
+    assert client.get(f"/api/runs/{awaiting_run}").json()["unscored_jobs"] == []
+    with session_factory() as db:
+        missed = UnscoredJob(run_id=awaiting_run, job_key="m1", title="SRE", url="https://x/1")
+        db.add(missed)
+        db.commit()
+    body = client.get(f"/api/runs/{awaiting_run}").json()
+    assert body["unscored_jobs"] == [
+        {"id": "m1", "title": "SRE", "company": "", "url": "https://x/1", "board": "Other"}
+    ]
+    # Never scored, so never approvable.
+    r = client.post(f"/api/runs/{awaiting_run}/approve", json={"approved_job_ids": ["m1"]})
+    assert r.status_code >= 400
+
+
+def test_startup_upgrades_a_database_from_before_unscored_jobs(client, awaiting_run):
+    UnscoredJob.__table__.drop(engine)
+    init_db()
+    assert client.get(f"/api/runs/{awaiting_run}").json()["unscored_jobs"] == []
