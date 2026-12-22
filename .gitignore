@@ -1,5 +1,21 @@
+# Secrets
 .env
+.env.*
+!.env.example
+
+# Python
 __pycache__/
 *.pyc
+.venv/
 .pytest_cache/
+.ruff_cache/
+.coverage
+pytest.xml
+
+# Local data (resumes, screenshots, SQLite)
+data/
+artifacts/
+*.db
+
+# OS
 .DS_Store

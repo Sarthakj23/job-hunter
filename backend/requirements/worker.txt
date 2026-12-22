@@ -1,0 +1,25 @@
+# Worker service: everything the API has, plus the LangGraph agent and Playwright.
+-r api.txt
+
+# Graph + durable checkpoints in Postgres (so a paused run survives restarts)
+langgraph>=0.2.60
+langgraph-checkpoint-postgres>=2.0
+langchain>=0.3.0
+langchain-core>=0.3.0
+langchain-community>=0.3.0
+
+# Google Gemini
+langchain-google-genai>=4.0.0
+google-genai>=1.0.0
+
+# Search
+langchain-tavily>=0.1.0     # optional; DuckDuckGo is the fallback
+ddgs>=9.0.0                # the fallback (duckduckgo-search was renamed to ddgs)
+
+# Resume parsing
+pypdf>=4.0.0
+
+# Browser automation (the Docker image runs `playwright install --with-deps chromium`)
+playwright>=1.44.0
+
+python-dotenv>=1.0.0

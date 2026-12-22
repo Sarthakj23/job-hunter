@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+# ---------------------------------------------------------------------------
+# Worker image: the LangGraph agent, Gemini clients and a headless Chromium.
+# Kept separate from the API image because Playwright + Chromium add ~1 GB.
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/app \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    UPLOAD_DIR=/data/uploads \
+    ARTIFACT_DIR=/data/artifacts \
+    JOB_HUNTER_ARTIFACTS=/data/artifacts
+
+WORKDIR /app
+
+COPY requirements/ requirements/
+RUN pip install -r requirements/worker.txt
+
+# libatomic1 comes first: Playwright's bundled Node needs it just to start, and the
+# slim base lacks it. --with-deps then installs Chromium's own system libraries.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && playwright install --with-deps chromium \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY app ./app
+COPY agent ./agent
+COPY worker ./worker
+
+RUN useradd --create-home --uid 1000 app \
+ && mkdir -p /data/uploads /data/artifacts \
+ && chown -R app:app /data
+USER app
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+  CMD celery -A worker.tasks:celery_app inspect ping -d "celery@$HOSTNAME" --timeout 5 || exit 1
+
+# One application at a time: parallel browsers on one ATS is the fastest way to get rate-limited.
+CMD ["celery", "-A", "worker.tasks:celery_app", "worker", "--loglevel=INFO", "--concurrency=1", "-Q", "runs"]
