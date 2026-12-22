@@ -114,6 +114,8 @@ ARCHITECTURE.md   design decisions and why
 | `GEMINI_API_KEY` | worker | — (required for real runs) |
 | `TAVILY_API_KEY` | worker | — (falls back to DuckDuckGo) |
 | `GEMINI_MODEL` / `GEMINI_FAST_MODEL` | worker | `gemini-3.7-flash` / `gemini-3.5-flash-lite` |
+| `GEMINI_REQUESTS_PER_MINUTE` | worker | `12` (raise it on a paid key) |
+| `GEMINI_TIMEOUT_SECONDS` / `GEMINI_SCORING_BUDGET_SECONDS` | worker | `45` / `300` |
 | `POSTGRES_PASSWORD` | compose | `jobhunter` |
 | `DATABASE_URL`, `REDIS_URL` | backend, worker | set by compose |
 | `MAX_UPLOAD_MB` | backend | `10` |

@@ -8,6 +8,7 @@ import { Button, ButtonLink } from '../components/Button'
 import { JobCard } from '../components/JobCard'
 import { AppShell } from '../components/AppShell'
 import { Stepper, type StageState } from '../components/Stepper'
+import { UnscoredJobs } from '../components/UnscoredJobs'
 import { APPLICATION_STATUS, RUN_STATUS, isWorking } from '../status'
 
 const POLL_MS = 1500
@@ -141,7 +142,12 @@ export function RunDetail() {
         <div className="empty card">
           <LoaderCircle className="spin" size={28} aria-hidden />
           <h2>{status.label}…</h2>
-          <p>This usually takes under a minute. You can leave this page — the run keeps going.</p>
+          <p>
+            {run.status === 'scoring'
+              ? 'Gemini’s request limit makes this the slow part: usually 2 to 3 minutes, 6 at most.'
+              : 'This usually takes under a minute.'}{' '}
+            You can leave this page — the run keeps going.
+          </p>
         </div>
       )}
 
@@ -256,6 +262,8 @@ export function RunDetail() {
           </ButtonLink>
         </div>
       )}
+
+      {!isWorking(run.status) && <UnscoredJobs jobs={run.unscored_jobs} />}
 
       <p className="page-foot">
         <Link to="/applications">View all applications →</Link>

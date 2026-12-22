@@ -73,13 +73,29 @@ gaps change how you write models:
 `Literal[...]` compiles to a string enum and works. Nested models
 (`ResumeData.experience: list[WorkExperience]`) work.
 
-### Rate limits
+### Rate limits and overload
 
-`evaluate_jobs_node` uses `.batch()` with `max_concurrency` from
-`GEMINI_MAX_CONCURRENCY`, defaulting to 3. The free tier's requests-per-minute
-ceiling is low enough that scoring ten jobs at concurrency 10 will return 429s for
-most of them. `return_exceptions=True` means those come back as exceptions in the
-result list rather than killing the node — failed postings get score 0 and a note.
+Scoring makes one call per job, so it is where Gemini's limits bite: the free tier
+allows 15 requests a minute on Flash-Lite, and an overloaded model can answer 503 or
+hold a request open for minutes. `agent/scoring.py` keeps a run bounded:
+
+- **Every request waits for a slot.** One `RateLimiter` per model spaces requests to
+  `GEMINI_REQUESTS_PER_MINUTE` (12). SDK retries are off for scoring because they would
+  bypass it; retries go through the limiter like any other request.
+- **Every call has a time limit** (`GEMINI_TIMEOUT_SECONDS`, 45), and no new request
+  starts once `GEMINI_SCORING_BUDGET_SECONDS` (300) is spent.
+- **The fast model is the fallback.** A failed job is retried on `GEMINI_FAST_MODEL`,
+  and after two failures in a row the rest of the run goes straight there. Its
+  judgement is rougher, but a rough score beats none.
+
+A job that still has no score goes in `unscored_jobs`, not in with a score of 0: "we
+don't know" and "bad match" are different things to tell someone looking for work. The
+UI lists them with links. If nothing at all could be scored, the run fails and says why.
+
+The search clean-up has a fallback too. If Gemini cannot turn the raw results into
+postings, `agent/postings.py` does it with rules: each board titles its pages in one
+fixed way, and the company is in the URL. The rules also drop pages that are not a
+single job, such as the "Jobs at X" page an expired posting redirects to.
 
 ### Safety filters
 
@@ -111,12 +127,13 @@ the checkpoint if something dies halfway. Everything else uses the default
 last-write-wins, because a re-run of `search_jobs_node` should replace the old
 results rather than accumulate duplicates.
 
-The state separates three lists that are tempting to collapse into one:
+The state separates lists that are tempting to collapse into one:
 
 | Field | Written by | Meaning |
 |---|---|---|
 | `found_jobs` | search | Everything the search turned up |
-| `scored_jobs` | evaluate | All of the above, with a score |
+| `scored_jobs` | evaluate | Every job that got a score |
+| `unscored_jobs` | evaluate | Jobs Gemini never answered for |
 | `shortlisted_jobs` | evaluate | Above threshold, ranked, capped |
 | `approved_jobs` | human | What the person actually picked |
 

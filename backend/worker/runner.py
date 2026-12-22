@@ -13,7 +13,7 @@ from typing import Any, Protocol
 from sqlalchemy.orm import Session
 
 from app.boards import detect_board
-from app.models import Application, Job, Run
+from app.models import Application, Job, Run, UnscoredJob
 
 log = logging.getLogger(__name__)
 
@@ -102,9 +102,22 @@ def start_run(run_id: str, agent: AgentLike, session_factory: SessionFactory) ->
         assert run is not None
         if values.get("found_jobs") is not None:
             run.found_count = len(values["found_jobs"])
+        run.jobs.clear()
+        run.unscored_jobs.clear()
+        db.flush()  # delete before insert, or a redelivery trips the (run_id, job_key) unique keys
+        # Keyed by id: the search clean-up can return the same posting twice.
+        for key, j in {j["id"]: j for j in values.get("unscored_jobs") or []}.items():
+            url = j.get("url", "")
+            run.unscored_jobs.append(
+                UnscoredJob(
+                    job_key=key,
+                    title=(j.get("title") or "")[:300],
+                    company=(j.get("company") or "")[:200],
+                    url=url,
+                    board=detect_board(url),
+                )
+            )
         if snapshot.next:  # paused inside human_approval_node
-            run.jobs.clear()
-            db.flush()  # delete before insert, or a redelivery trips the (run_id, job_key) unique key
             for j in values.get("shortlisted_jobs") or []:
                 url = j.get("url", "")
                 run.jobs.append(

@@ -90,7 +90,7 @@ def add_run(session_factory, **fields) -> None:
 def load(session_factory) -> Run:
     with session_factory() as db:
         run = db.get(Run, "r1")
-        _ = run.jobs, run.applications  # load before the session closes
+        _ = run.jobs, run.unscored_jobs, run.applications  # load before the session closes
         return run
 
 
@@ -212,3 +212,24 @@ def test_redelivered_start_replaces_the_shortlist(session_factory):
         db.commit()
     assert runner.start_run("r1", paused_agent(), session_factory) == "awaiting_approval"
     assert [j.job_key for j in load(session_factory).jobs] == ["j1", "j2"]
+
+
+MISSED = {"id": "m1", "title": "SRE", "company": "Gamma", "url": "https://jobs.lever.co/gamma/3"}
+
+
+def test_unscored_jobs_are_saved_next_to_the_shortlist(session_factory):
+    add_run(session_factory)
+    agent = paused_agent()
+    agent.start_values["unscored_jobs"] = [MISSED, MISSED]  # search can repeat a posting
+    assert runner.start_run("r1", agent, session_factory) == "awaiting_approval"
+    run = load(session_factory)
+    assert [(j.job_key, j.title, j.board) for j in run.unscored_jobs] == [("m1", "SRE", "Lever")]
+    assert "m1" not in [j.job_key for j in run.jobs]
+
+
+def test_no_matches_still_shows_what_was_missed(session_factory):
+    add_run(session_factory)
+    values = {"found_jobs": [{}] * 2, "unscored_jobs": [MISSED], "status": "no_matches"}
+    agent = FakeAgent(start_values=values, paused=False)
+    assert runner.start_run("r1", agent, session_factory) == "no_matches"
+    assert len(load(session_factory).unscored_jobs) == 1

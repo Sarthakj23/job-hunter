@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import time
+from functools import lru_cache
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -50,6 +51,8 @@ from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
 from agent.apply_tool import apply_to_job
+from agent.postings import UNKNOWN, company_from_url, posting_from_result
+from agent.scoring import RateLimiter, ScoringModel, score_all
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +70,15 @@ GEMINI_FAST_MODEL = os.getenv("GEMINI_FAST_MODEL", "gemini-3.5-flash-lite")
 # Gemini's free tier has a low requests-per-minute ceiling. Raise this once you
 # are on a paid key.
 SCORING_CONCURRENCY = int(os.getenv("GEMINI_MAX_CONCURRENCY", "3"))
+
+# Scoring requests per minute, per model. The free tier allows 15 on Flash-Lite;
+# 12 leaves room for the parsing and search clean-up calls.
+REQUESTS_PER_MINUTE = float(os.getenv("GEMINI_REQUESTS_PER_MINUTE", "12"))
+
+# An overloaded Gemini can hold a request open for minutes, so every call gets a
+# time limit and scoring as a whole gets a budget.
+REQUEST_TIMEOUT = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "45"))
+SCORING_BUDGET = float(os.getenv("GEMINI_SCORING_BUDGET_SECONDS", "300"))
 
 
 def _resolve_api_key() -> str:
@@ -104,7 +116,7 @@ def _safety_settings():
         return None
 
 
-def get_llm(model: str | None = None, reasoning_effort: str | None = None):
+def get_llm(model: str | None = None, reasoning_effort: str | None = None, max_retries: int = 3):
     """
     Build a Gemini chat model.
 
@@ -125,7 +137,11 @@ def get_llm(model: str | None = None, reasoning_effort: str | None = None):
 
     from langchain_google_genai import ChatGoogleGenerativeAI
 
-    kwargs: dict[str, Any] = {"model": model or GEMINI_MODEL, "max_retries": 3}
+    kwargs: dict[str, Any] = {
+        "model": model or GEMINI_MODEL,
+        "max_retries": max_retries,
+        "timeout": REQUEST_TIMEOUT,
+    }
     if reasoning_effort:
         kwargs["reasoning_effort"] = reasoning_effort
     safety = _safety_settings()
@@ -135,8 +151,9 @@ def get_llm(model: str | None = None, reasoning_effort: str | None = None):
     try:
         return ChatGoogleGenerativeAI(**kwargs)
     except (TypeError, ValueError) as exc:
-        logger.warning("Gemini rejected an option (%s) — retrying with the model name only.", exc)
-        return ChatGoogleGenerativeAI(model=kwargs["model"])
+        logger.warning("Gemini rejected an option (%s) — retrying without the optional ones.", exc)
+        required = {k: kwargs[k] for k in ("model", "max_retries", "timeout")}
+        return ChatGoogleGenerativeAI(**required)
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +262,8 @@ class AgentState(TypedDict, total=False):
     found_jobs: list[dict]
 
     # --- produced by evaluate_jobs_node -------------------------------------
-    scored_jobs: list[dict]  # every job, with score attached
+    scored_jobs: list[dict]  # every job that got a score, with it attached
+    unscored_jobs: list[dict]  # Gemini never answered for these; not the same as a low score
     shortlisted_jobs: list[dict]  # >= threshold, sorted, capped
 
     # --- produced by human_approval_node ------------------------------------
@@ -456,12 +474,14 @@ def search_jobs_node(state: AgentState) -> dict:
         )
         postings = [p for p in extracted.jobs if p.url]
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Extraction failed, falling back to raw results: %s", exc)
-        postings = [JobPosting(title=r["title"], url=r["url"], description=r["content"]) for r in deduped]
+        logger.warning("Extraction failed, reading the raw results with rules instead: %s", exc)
+        postings = [JobPosting(**p) for r in deduped if (p := posting_from_result(r))]
 
     jobs = []
     for p in postings:
         d = p.model_dump()
+        if d["company"] in ("", UNKNOWN):
+            d["company"] = company_from_url(p.url)
         d["id"] = job_id(p.url)
         d["source"] = provider
         jobs.append(d)
@@ -483,6 +503,18 @@ Penalise seniority mismatch heavily in both directions. Do not inflate scores to
 be encouraging — a shortlist full of 90s is useless to the candidate."""
 
 
+@lru_cache
+def _limiter(model: str) -> RateLimiter:
+    """One per model for the life of the process, so back-to-back runs share the quota."""
+    return RateLimiter(REQUESTS_PER_MINUTE)
+
+
+def _scoring_model(name: str) -> ScoringModel:
+    # max_retries=1: retries inside the SDK would bypass the rate limiter.
+    llm = get_llm(model=name, reasoning_effort="medium", max_retries=1)
+    return ScoringModel(name, llm.with_structured_output(JobEvaluation).invoke, _limiter(name))
+
+
 def evaluate_jobs_node(state: AgentState) -> dict:
     """Score every found job against the resume, then filter and rank."""
     jobs = state.get("found_jobs") or []
@@ -491,7 +523,7 @@ def evaluate_jobs_node(state: AgentState) -> dict:
     max_shortlist = state.get("max_shortlist", 10)
 
     if not jobs:
-        return {"scored_jobs": [], "shortlisted_jobs": [], "status": "no_jobs_found"}
+        return {"scored_jobs": [], "unscored_jobs": [], "shortlisted_jobs": [], "status": "no_jobs_found"}
 
     profile = json.dumps(
         {
@@ -505,10 +537,7 @@ def evaluate_jobs_node(state: AgentState) -> dict:
         indent=2,
     )
 
-    # This is the judgement call the whole system rests on — good model, real
-    # thinking budget.
-    chain = get_llm(model=GEMINI_MODEL, reasoning_effort="medium").with_structured_output(JobEvaluation)
-    batch_inputs = [
+    prompts = [
         [
             SystemMessage(content=EVAL_SYSTEM),
             HumanMessage(
@@ -522,40 +551,61 @@ def evaluate_jobs_node(state: AgentState) -> dict:
         for j in jobs
     ]
 
-    # Concurrency is capped low because Gemini's free tier limits requests per
-    # minute. return_exceptions keeps one bad posting from killing the node.
+    # This is the judgement call the whole system rests on, so it starts on the good
+    # model with a real thinking budget. The fast one takes over if that is overloaded.
     try:
-        evaluations = chain.batch(
-            batch_inputs,
-            config={"max_concurrency": SCORING_CONCURRENCY},
-            return_exceptions=True,
+        evaluations = score_all(
+            prompts,
+            _scoring_model(GEMINI_MODEL),
+            _scoring_model(GEMINI_FAST_MODEL),
+            workers=SCORING_CONCURRENCY,
+            budget_seconds=SCORING_BUDGET,
         )
     except Exception as exc:  # noqa: BLE001
         return {"errors": [f"Scoring failed: {exc}"], "status": "evaluation_failed"}
 
-    scored = []
+    scored, unscored = [], []
     for job, ev in zip(jobs, evaluations, strict=True):
-        enriched = dict(job)
-        if isinstance(ev, JobEvaluation):
-            enriched.update(
+        if ev is None:
+            unscored.append(dict(job))
+            continue
+        scored.append(
+            {
+                **job,
                 # Clamp in Python — Gemini drops ge/le from the schema.
-                score=max(0, min(100, int(ev.score))),
-                verdict=ev.verdict,
-                reasoning=ev.reasoning,
-                matched_skills=ev.matched_skills,
-                missing_skills=ev.missing_skills,
-            )
-        else:
-            logger.warning("Scoring failed for %s: %s", job.get("url"), ev)
-            enriched.update(score=0, verdict="weak", reasoning="Scoring failed for this posting.")
-        scored.append(enriched)
+                "score": max(0, min(100, int(ev.score))),
+                "verdict": ev.verdict,
+                "reasoning": ev.reasoning,
+                "matched_skills": ev.matched_skills,
+                "missing_skills": ev.missing_skills,
+            }
+        )
+
+    if not scored:
+        return {
+            "scored_jobs": [],
+            "unscored_jobs": unscored,
+            "shortlisted_jobs": [],
+            "errors": [
+                f"Found {len(jobs)} jobs, but Gemini could not score any of them. It is probably "
+                "overloaded or over its request limit. Try again in a few minutes."
+            ],
+            "status": "evaluation_failed",
+        }
 
     scored.sort(key=lambda j: j["score"], reverse=True)
     shortlist = [j for j in scored if j["score"] >= threshold][:max_shortlist]
 
-    logger.info("Scored %d jobs, %d cleared the threshold of %d", len(scored), len(shortlist), threshold)
+    logger.info(
+        "Scored %d of %d jobs, %d cleared the threshold of %d",
+        len(scored),
+        len(jobs),
+        len(shortlist),
+        threshold,
+    )
     return {
         "scored_jobs": scored,
+        "unscored_jobs": unscored,
         "shortlisted_jobs": shortlist,
         "status": "awaiting_approval" if shortlist else "no_matches",
     }

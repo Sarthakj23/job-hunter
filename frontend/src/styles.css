@@ -670,6 +670,8 @@ button {
   padding-top: 40px;
   padding-bottom: 64px;
   display: grid;
+  /* Not the default 1fr, which grows to fit wide content and scrolls the page sideways. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 24px;
 }
 .card {
@@ -946,6 +948,56 @@ button {
 .empty svg {
   color: var(--teal-500);
 }
+.unscored {
+  padding: 16px 24px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.unscored summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+}
+.unscored summary svg {
+  color: var(--amber-600);
+}
+.unscored summary::after {
+  content: 'Show';
+  margin-left: auto;
+  font-size: 13px;
+  color: var(--teal-600);
+}
+.unscored[open] summary::after {
+  content: 'Hide';
+}
+.unscored p {
+  margin: 12px 0;
+}
+.unscored ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.unscored li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.unscored li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.unscored li strong {
+  color: var(--ink);
+}
+.unscored .text-link {
+  flex-shrink: 0;
+}
 .results {
   padding: 24px;
   display: grid;
@@ -1093,8 +1145,41 @@ button {
   .job-card {
     flex-wrap: wrap;
   }
+  .job-card {
+    gap: 14px;
+    padding: 18px;
+  }
   .job-card__score {
+    flex: 1 0 100%;
     flex-direction: row;
+    justify-content: space-between;
+  }
+  .action-bar {
+    padding: 14px 16px;
+    gap: 12px;
+  }
+  .action-bar__mode > span {
+    display: none;
+  }
+  .action-bar__mode,
+  .segmented,
+  .action-bar__buttons {
+    width: 100%;
+  }
+  .segmented button,
+  .action-bar__buttons .btn {
+    flex: 1 1 auto;
+    padding-inline: 8px;
+  }
+  .action-bar__buttons {
+    gap: 4px;
+  }
+  .cta__actions,
+  .results li {
+    flex-wrap: wrap;
+  }
+  .results li {
+    gap: 8px;
   }
   .section {
     padding: 64px 0;

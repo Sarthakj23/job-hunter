@@ -33,6 +33,9 @@ class Run(Base):
     jobs: Mapped[list["Job"]] = relationship(
         back_populates="run", cascade="all, delete-orphan", order_by="Job.score.desc()"
     )
+    unscored_jobs: Mapped[list["UnscoredJob"]] = relationship(
+        back_populates="run", cascade="all, delete-orphan", order_by="UnscoredJob.id"
+    )
     applications: Mapped[list["Application"]] = relationship(
         back_populates="run", cascade="all, delete-orphan", order_by="Application.id"
     )
@@ -59,6 +62,24 @@ class Job(Base):
     missing_skills: Mapped[list[str]] = mapped_column(JSON, default=list)
 
     run: Mapped[Run] = relationship(back_populates="jobs")
+
+
+class UnscoredJob(Base):
+    """A posting Gemini never managed to score, kept so the UI can show it was missed.
+    A table rather than a column on runs: create_all adds it to existing databases."""
+
+    __tablename__ = "unscored_jobs"
+    __table_args__ = (UniqueConstraint("run_id", "job_key"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), index=True)
+    job_key: Mapped[str] = mapped_column(String(32))
+    title: Mapped[str] = mapped_column(String(300), default="")
+    company: Mapped[str] = mapped_column(String(200), default="")
+    url: Mapped[str] = mapped_column(Text)
+    board: Mapped[str] = mapped_column(String(40), default="Other")
+
+    run: Mapped[Run] = relationship(back_populates="unscored_jobs")
 
 
 class Application(Base):

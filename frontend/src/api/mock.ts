@@ -5,9 +5,9 @@
 // the worker moving through parse -> search -> score and then pausing for
 // approval. State lives in localStorage so a page refresh keeps the run.
 
-import type { Application, ApplicationStatus, ApplyMode, CreateRunInput, Job, Run } from './types'
+import type { Application, ApplicationStatus, ApplyMode, CreateRunInput, Job, Run, UnscoredJob } from './types'
 
-const KEY = 'jh:mock:v1'
+const KEY = 'jh:mock:v2'
 const PHASES: [Run['status'], number][] = [
   ['queued', 600],
   ['parsing', 1500],
@@ -126,6 +126,15 @@ const POOL: Omit<Job, 'id'>[] = [
   },
 ]
 
+const UNSCORED: Omit<UnscoredJob, 'id'>[] = [
+  {
+    title: 'Backend Engineer, Search',
+    company: 'Quillstone',
+    url: 'https://jobs.lever.co/quillstone/77ab01c2',
+    board: 'Lever',
+  },
+]
+
 function resultStatus(job: Job, mode: ApplyMode): ApplicationStatus {
   if (job.board === 'Ashby') return 'manual_required' // custom questions get flagged
   return mode === 'fill_and_submit' ? 'submitted' : 'filled_not_submitted'
@@ -141,6 +150,7 @@ function advance(run: StoredRun): Run {
         out.status = status
         out.found_count = status === 'scoring' ? 24 : 0
         out.jobs = []
+        out.unscored_jobs = []
         return out
       }
       t -= ms
@@ -186,6 +196,7 @@ export const mockApi = {
       resume_name: input.resume.name,
       found_count: 24,
       jobs: POOL.filter((j) => j.score >= input.score_threshold).map((j) => ({ ...j, id: id() })),
+      unscored_jobs: UNSCORED.map((j) => ({ ...j, id: id() })),
       approved_job_ids: [],
       mode: 'fill_and_stop',
       results: [],

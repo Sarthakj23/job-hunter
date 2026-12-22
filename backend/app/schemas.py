@@ -43,6 +43,14 @@ class JobOut(BaseModel):
     missing_skills: list[str]
 
 
+class UnscoredJobOut(BaseModel):
+    id: str
+    title: str
+    company: str
+    url: str
+    board: str
+
+
 class ApplicationOut(BaseModel):
     id: str
     run_id: str
@@ -67,6 +75,7 @@ class RunOut(BaseModel):
     resume_name: str
     found_count: int
     jobs: list[JobOut]
+    unscored_jobs: list[UnscoredJobOut]
     approved_job_ids: list[str]
     mode: ApplyMode
     results: list[ApplicationOut]
@@ -127,6 +136,10 @@ def run_out(run: models.Run) -> RunOut:
         resume_name=run.resume_name,
         found_count=run.found_count,
         jobs=[job_out(j) for j in run.jobs],
+        unscored_jobs=[
+            UnscoredJobOut(id=j.job_key, title=j.title, company=j.company, url=j.url, board=j.board)
+            for j in run.unscored_jobs
+        ],
         approved_job_ids=run.approved_job_ids or [],
         mode=run.mode,  # type: ignore[arg-type]
         results=[application_out(a) for a in run.applications],
