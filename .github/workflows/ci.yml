@@ -121,7 +121,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Boot the stack
-        # The worker is left out: it needs a Gemini key to do anything useful.
+        # The worker starts later, so the queue can be checked before it is drained.
         run: docker compose up --build -d --wait --wait-timeout 180 postgres redis backend frontend
       - name: API is healthy through nginx
         run: curl --fail --silent --show-error http://localhost:8080/api/health
@@ -138,6 +138,34 @@ jobs:
           id=$(echo "$run" | jq -r .id)
           curl --fail --silent "http://localhost:8080/api/runs/$id" | jq -e '.status == "queued"'
           docker compose exec -T redis redis-cli llen runs | grep -q '^1$'
+          echo "RUN_ID=$id" >> "$GITHUB_ENV"
+      - name: Worker starts and is healthy
+        run: docker compose up --build -d --wait --wait-timeout 240 worker
+      - name: Worker takes the run off the queue and reports back
+        # No Gemini key needed: the agent rejects the dummy PDF before calling the model.
+        # Reaching that error proves queue, shared uploads volume, agent and database work.
+        run: |
+          for _ in $(seq 1 30); do
+            run=$(curl --fail --silent "http://localhost:8080/api/runs/$RUN_ID")
+            [ "$(echo "$run" | jq -r .status)" = failed ] && break
+            sleep 2
+          done
+          echo "$run"
+          echo "$run" | jq -e '.status == "failed" and (.error | startswith("Could not read the PDF"))'
+      - name: Chromium launches inside the worker
+        run: |
+          docker compose exec -T worker python -c "
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.set_content('<h1>ok</h1>')
+              assert page.inner_text('h1') == 'ok'
+              page.screenshot(path='/data/artifacts/ci-smoke.png')
+              print('Chromium', browser.version)
+          "
+      - name: Screenshot is served through nginx
+        run: curl --fail --silent --show-error -o /dev/null http://localhost:8080/api/artifacts/ci-smoke.png
       - name: Show logs on failure
         if: failure()
         run: docker compose logs --no-color
