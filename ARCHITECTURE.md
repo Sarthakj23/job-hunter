@@ -1,4 +1,4 @@
-# AI Job Hunter — architecture plan (Gemini edition)
+# AI Job Hunter — architecture
 
 ## 1. Why a StateGraph and not an agent loop
 
@@ -154,17 +154,21 @@ region side-effect free — no writes, no API calls, no counters. In
 
 `MemorySaver` keeps checkpoints in the Python process. Fine for a demo, wrong the
 moment you want a person to approve jobs from their phone an hour later, or you
-restart the server, or you run more than one Streamlit worker.
+restart the server, or you run more than one worker.
+
+In Docker the worker uses `PostgresSaver` against the same Postgres as the API
+(`backend/worker/agent_adapter.py`):
 
 ```python
-from langgraph.checkpoint.sqlite import SqliteSaver
-with SqliteSaver.from_conn_string("checkpoints.sqlite") as cp:
-    graph = build_graph(checkpointer=cp)
+with PostgresSaver.from_conn_string(settings.checkpoint_url) as saver:
+    saver.setup()                       # idempotent
+    graph = build_graph(checkpointer=saver)
 ```
 
-The `thread_id` in `config` is the resume token. Store it wherever the user's
-session lives and the paused graph can be picked up from any process that shares
-the checkpoint store.
+The `thread_id` is the run id, so the `runs` row and the checkpoint line up. The
+task that pauses at the interrupt and the task that resumes it can run on
+different workers, hours apart, across restarts. `MemorySaver` is only used when
+`DATABASE_URL` is not Postgres (local experiments).
 
 ## 6. Search strategy
 
@@ -207,7 +211,7 @@ decide with — which quietly defeats the purpose of the breakpoint.
 
 ## 8. The apply tool
 
-`apply_tool.py` contains no model calls at all. It is deterministic browser
+`agent/apply_tool.py` contains no model calls at all. It is deterministic browser
 automation, which is why switching the whole project to Gemini did not touch it.
 
 Three details that matter:
@@ -216,7 +220,7 @@ Three details that matter:
   You get visual proof of what it would have sent. Flip to `submit=True` per board
   once you have seen the screenshot.
 - **Runs in a fresh thread.** Playwright's sync API raises if it finds an asyncio
-  loop in the current thread, which Streamlit and some LangGraph runtimes have.
+  loop in the current thread, which some web servers and LangGraph runtimes have.
   A `ThreadPoolExecutor(max_workers=1)` gives it a clean thread.
 - **Named unsupported boards.** Workday, LinkedIn, Indeed, Taleo and iCIMS return
   `status: "unsupported"` with a reason instead of half-filling a form and
@@ -226,25 +230,52 @@ Field resolution goes CSS selectors → accessible label regex → give up and r
 the field as skipped. Applications run serially with a four-second gap. Parallel
 browser sessions against one ATS is the fastest route to a rate limit.
 
-## 9. Streamlit integration
+## 9. Web app, worker and the pause
 
-The trap: Streamlit re-runs the whole script on every widget interaction. A graph
-built at module scope is rebuilt on every click, taking its `MemorySaver` and the
-paused thread with it.
+The Streamlit UI is replaced by a React app, a FastAPI API and a Celery worker.
+The graph never runs inside a web request: a run takes minutes, and Playwright
+needs a browser the API image does not ship.
 
-```python
-@st.cache_resource
-def get_graph():
-    return build_graph()
+```
+POST /api/runs ─▶ runs row (queued) ─▶ Redis ─▶ worker: stream graph until interrupt
+                                                   │  mirrors node progress into runs.status
+                                                   ▼
+GET /api/runs/{id} ◀── polled by the UI ── runs + jobs rows (awaiting_approval)
+
+POST /api/runs/{id}/approve ─▶ runs.approved_job_ids, mode ─▶ Redis ─▶ worker:
+      Command(resume={"approved_job_ids": [...], "submit": bool}) ─▶ applications rows
 ```
 
-`cache_resource` pins one instance per server process. The `thread_id` lives in
-`st.session_state`, and `st.session_state.phase` drives which of the three views
-renders — setup, approval, results.
+- **The API never imports the agent.** It sends tasks by name
+  (`app/queue.py`), so its image stays small and has no Gemini or Playwright deps.
+- **Postgres is the source of truth for the UI**, the checkpoint is the source of
+  truth for the graph. `worker/runner.py` copies graph state into `runs`, `jobs`
+  and `applications` after every node, so the UI never reads checkpoints.
+- **Submit is decided at approval time**, not at the start of the run. The resume
+  payload carries `submit`, which `human_approval_node` writes into state.
+- **Redelivery is safe.** Tasks use `acks_late`, and the runner checks the run's
+  status before doing anything and replaces rows rather than appending, so a task
+  that is delivered twice does not double the shortlist or the applications.
+- **One browser at a time.** The worker runs with `--concurrency=1`; scale
+  with more worker containers, not more threads.
 
-The approval view reads the interrupt payload fresh from `graph.get_state(config)`
-on every rerun rather than caching it in session state, so the checkpoint stays
-the single source of truth about where the graph is.
+## 9a. Containers and pipeline
+
+| Container | Image | Role |
+|---|---|---|
+| `frontend` | nginx + Vite build | Serves the SPA, proxies `/api` to `backend` |
+| `backend` | `python:3.12-slim` | FastAPI, uploads, screenshots under `/api/artifacts` |
+| `worker` | `python:3.12-slim` + Chromium | Celery, LangGraph, Gemini, Playwright |
+| `postgres` | `postgres:16-alpine` | Runs, jobs, applications, LangGraph checkpoints |
+| `redis` | `redis:7-alpine` | Task queue |
+
+`backend` and `worker` share the `uploads` and `artifacts` volumes: the API writes
+the resume the worker reads, and the worker writes the screenshots the API serves.
+
+CI (`.github/workflows/ci.yml`) runs lint and tests against a real Postgres, builds
+all three images, then boots the stack with Compose and drives it over HTTP.
+CD (`.github/workflows/cd.yml`) runs only after CI passes on `main`, and pushes
+the images to GHCR tagged `latest` and `sha-<commit>`, plus semver on `v*` tags.
 
 ## 10. What this does not solve
 
@@ -272,4 +303,5 @@ the single source of truth about where the graph is.
 | Multimodal resume parsing | Gemini accepts PDFs natively — send the file instead of `pypdf` text and you keep layout, tables and two-column resumes that text extraction mangles |
 | Deduplication across runs | Persist applied URLs; filter in `search_jobs_node` |
 | Retry on transient failure | Conditional edge from `auto_apply_node` back to itself with a retry counter in state |
-| Application tracking | Postgres checkpointer plus a separate results table keyed on `thread_id` |
+| Accounts | Runs are global today; add users and scope `runs` to them before anyone else uses the deployment |
+| Live progress | Replace polling with server-sent events from the worker |
