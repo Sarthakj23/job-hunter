@@ -27,7 +27,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 from langchain_core.tools import tool
@@ -140,7 +140,11 @@ FIELD_MAPS: dict[str, dict[str, tuple[str, list[str], list[str]]]] = {
         ),
         "linkedin": ("linkedin", ["input[name*='linkedin' i]", "input[id*='linkedin' i]"], [r"linkedin"]),
         "github": ("github", ["input[name*='github' i]"], [r"github"]),
-        "location": ("location", ["input[name*='location' i]", "input[name*='city' i]"], [r"location", r"city"]),
+        "location": (
+            "location",
+            ["input[name*='location' i]", "input[name*='city' i]"],
+            [r"location", r"city"],
+        ),
     },
 }
 
@@ -225,7 +229,7 @@ def _upload_resume(page, resume_path: str) -> bool:
     return False
 
 
-def _find_blocking_wall(page) -> Optional[str]:
+def _find_blocking_wall(page) -> str | None:
     for sel in BOT_WALL_MARKERS:
         try:
             if page.locator(sel).first.count():
@@ -325,7 +329,9 @@ def _run_application(
                 page.screenshot(path=str(shot_path), full_page=False)
                 result.update(
                     status="manual_required",
-                    error=("A CAPTCHA is on the page." if wall == "captcha" else "The form is behind a login."),
+                    error=(
+                        "A CAPTCHA is on the page." if wall == "captcha" else "The form is behind a login."
+                    ),
                     screenshot=str(shot_path),
                 )
                 return result
@@ -357,7 +363,9 @@ def _run_application(
             result["screenshot"] = str(shot_path)
 
             if not result["filled_fields"]:
-                result.update(status="failed", error="No known fields matched. This page needs a custom adapter.")
+                result.update(
+                    status="failed", error="No known fields matched. This page needs a custom adapter."
+                )
                 return result
 
             # --- submit -----------------------------------------------------
@@ -454,13 +462,15 @@ def apply_to_job(
 
     # Fresh thread: keeps Playwright's sync API away from any running event loop.
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(
-            _run_application, job_url, candidate, resume_path, submit, headless, timeout_ms
-        )
+        future = pool.submit(_run_application, job_url, candidate, resume_path, submit, headless, timeout_ms)
         try:
             return future.result(timeout=(timeout_ms / 1000) * 4 + 60)
         except concurrent.futures.TimeoutError:
-            return {"status": "failed", "error": "Browser session exceeded its overall time budget.", "filled_fields": []}
+            return {
+                "status": "failed",
+                "error": "Browser session exceeded its overall time budget.",
+                "filled_fields": [],
+            }
 
 
 if __name__ == "__main__":

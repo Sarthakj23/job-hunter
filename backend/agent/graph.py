@@ -1,5 +1,5 @@
 """
-agent.py — LangGraph StateGraph for the AI Job Hunter & Auto-Applier.
+agent/graph.py — LangGraph StateGraph for the AI Job Hunter & Auto-Applier.
 Powered by Google Gemini via langchain-google-genai.
 
 Graph shape:
@@ -41,7 +41,7 @@ import json
 import logging
 import os
 import time
-from typing import Annotated, Any, Literal, Optional, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -49,7 +49,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
-from apply_tool import apply_to_job
+from agent.apply_tool import apply_to_job
 
 logger = logging.getLogger(__name__)
 
@@ -222,19 +222,19 @@ class JobEvaluation(BaseModel):
 
 
 class SearchPreferences(TypedDict, total=False):
-    keywords: str            # free-text override, e.g. "backend python fintech"
-    location: str            # "Mumbai", "Remote", "India"
+    keywords: str  # free-text override, e.g. "backend python fintech"
+    location: str  # "Mumbai", "Remote", "India"
     remote_only: bool
-    boards: list[str]        # domains to restrict search to
+    boards: list[str]  # domains to restrict search to
 
 
 class AgentState(TypedDict, total=False):
     # --- inputs, set once by the caller -------------------------------------
     resume_path: str
     search_preferences: SearchPreferences
-    score_threshold: int          # jobs below this are dropped
-    max_shortlist: int            # cap on how many jobs reach the human
-    submit_applications: bool     # False = fill the form and stop (dry run)
+    score_threshold: int  # jobs below this are dropped
+    max_shortlist: int  # cap on how many jobs reach the human
+    submit_applications: bool  # False = fill the form and stop (dry run)
     headless: bool
 
     # --- produced by parse_resume_node --------------------------------------
@@ -245,7 +245,7 @@ class AgentState(TypedDict, total=False):
     found_jobs: list[dict]
 
     # --- produced by evaluate_jobs_node -------------------------------------
-    scored_jobs: list[dict]       # every job, with score attached
+    scored_jobs: list[dict]  # every job, with score attached
     shortlisted_jobs: list[dict]  # >= threshold, sorted, capped
 
     # --- produced by human_approval_node ------------------------------------
@@ -534,7 +534,7 @@ def evaluate_jobs_node(state: AgentState) -> dict:
         return {"errors": [f"Scoring failed: {exc}"], "status": "evaluation_failed"}
 
     scored = []
-    for job, ev in zip(jobs, evaluations):
+    for job, ev in zip(jobs, evaluations, strict=True):
         enriched = dict(job)
         if isinstance(ev, JobEvaluation):
             enriched.update(
@@ -571,8 +571,9 @@ def human_approval_node(state: AgentState) -> dict:
     and interrupt() returns the resume payload.
 
     Expected resume payload:
-        {"approved_job_ids": ["a1b2c3d4e5", ...]}
+        {"approved_job_ids": ["a1b2c3d4e5", ...], "submit": false}
     or  {"approved_job_ids": []}
+    "submit" is optional; when absent the run's submit_applications is kept.
     """
     shortlist = state.get("shortlisted_jobs") or []
 
@@ -608,6 +609,9 @@ def human_approval_node(state: AgentState) -> dict:
     return {
         "approved_jobs": approved,
         "rejected_job_ids": rejected,
+        # The web UI picks fill-and-stop vs fill-and-submit at approval time, so
+        # the resume payload may override what the run started with.
+        "submit_applications": bool((decision or {}).get("submit", state.get("submit_applications", False))),
         "status": "approved" if approved else "declined",
     }
 
@@ -728,7 +732,7 @@ def build_graph(checkpointer=None):
 # ---------------------------------------------------------------------------
 
 
-def get_pending_interrupt(snapshot) -> Optional[dict]:
+def get_pending_interrupt(snapshot) -> dict | None:
     """
     Pull the interrupt payload out of a StateSnapshot, across LangGraph versions.
     Returns None if the graph is not currently paused.
@@ -748,9 +752,12 @@ def is_paused(snapshot) -> bool:
     return bool(getattr(snapshot, "next", ())) and get_pending_interrupt(snapshot) is not None
 
 
-def resume_command(approved_job_ids: list[str]) -> Command:
+def resume_command(approved_job_ids: list[str], submit: bool | None = None) -> Command:
     """Build the payload human_approval_node expects."""
-    return Command(resume={"approved_job_ids": approved_job_ids})
+    payload: dict[str, Any] = {"approved_job_ids": approved_job_ids}
+    if submit is not None:
+        payload["submit"] = submit
+    return Command(resume=payload)
 
 
 # ---------------------------------------------------------------------------
