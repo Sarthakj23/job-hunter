@@ -22,4 +22,4 @@ pypdf>=4.0.0
 # Browser automation (the Docker image runs `playwright install --with-deps chromium`)
 playwright>=1.44.0
 
-python-dotenv>=1.0.0
+python-dotenv>=1.2.4
